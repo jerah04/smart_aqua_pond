@@ -42,14 +42,14 @@ const int PIN_TURBIDITY      = A2;
 const int RELAY_ON  = LOW;
 const int RELAY_OFF = HIGH;
 
-// ================= GEOMETRY & CALIBRATION =================
-const float SENSOR_MOUNT_HEIGHT_CM = 50.0; // Distance from tank floor up to ultrasonic sensor
-const float TANK_FULL_DEPTH_CM      = 35.0; // Normal water depth when full
-const float DRAIN_TARGET_DEPTH_CM   = 28.0; // Water depth at end of 20% partial drain
+// ================= GEOMETRY & CALIBRATION (23 L Aquarium) =================
+const float SENSOR_MOUNT_HEIGHT_CM = 42.0; // Distance from tank floor up to JSN-SR04T sensor (keeps >=22 cm clearance above water)
+const float TANK_FULL_DEPTH_CM      = 20.0; // Normal full water depth for 23 L tank (~25 cm tall glass)
+const float DRAIN_TARGET_DEPTH_CM   = 16.0; // Water depth at end of 20% partial drain (20 cm -> 16 cm)
 const float MAX_TEMP_DELTA_REF_C    = 2.0;  // Max difference between tank & refill water
 
-// pH Calibration parameters (update these after running ph_calibration.ino)
-float phNeutralVoltage = 2.50; // Voltage at neutral pH
+// pH Calibration parameters (calibrated to PH-4502C trimpot + pH 6.86 buffer solution)
+float phNeutralVoltage = 2.42; // Voltage at pH 6.86 / 7.0 neutral buffer
 float phSlope          = -3.50; // pH units per volt change
 
 // ================= SYSTEM STATES =================
@@ -64,7 +64,7 @@ SystemState currentState = STATE_NORMAL;
 
 // Timers and intervals (non-blocking)
 unsigned long lastSensorReadTime = 0;
-const unsigned long SENSOR_INTERVAL_MS = 2000; // Read sensors every 2 seconds
+const unsigned long SENSOR_INTERVAL_MS = 1000; // Read and stream all 5 sensors every 1 second
 
 unsigned long lastFeederScheduleTime = 0;
 const unsigned long FEED_INTERVAL_MS = 28800000UL; // Every 8 hours (8 * 3600 * 1000)
@@ -97,7 +97,7 @@ void readSensors();
 void updateAutomationLogic();
 void broadcastTelemetryJSON();
 void processIncomingCommands();
-void triggerFeedCycle();
+void triggerFeedCycle(int grams = 50);
 void startWaterChangeCycle();
 void stopAllPumps();
 float getFilteredDistance();
@@ -169,7 +169,7 @@ void readSensors() {
   sensorTempTank.requestTemperatures();
   float readTank = sensorTempTank.getTempCByIndex(0);
 
-  if (readTank > -40.0 && readTank < 85.0) {
+  if (readTank > 5.0 && readTank < 85.0) {
     tempTank = readTank;
   } else {
     // DIAGNOSTIC ALERT: Sensor not responding or returning -127.00
@@ -297,10 +297,39 @@ void updateAutomationLogic() {
 }
 
 // ================= ACTUATION ACTIONS =================
-void triggerFeedCycle() {
-  feederServo.write(180); // Spin 360° servo forward to dispense pellets
-  delay(1200);            // Dispense duration
-  feederServo.write(90);  // 90 = STOP command for 360° continuous rotation servo!
+void triggerFeedCycle(int grams) {
+  int clampedGrams = constrain(grams, 5, 500);
+  // 360° Continuous Servo Gate Mode: Open (Left) -> Hold Open (Drop Pellets) -> Close (Right)
+  const unsigned long GATE_MOVE_MS = 350; // Time to swing gate open/closed (~90° travel)
+  unsigned long holdMs = (unsigned long)clampedGrams * 20UL;
+  if (holdMs < 400) holdMs = 400;
+  if (holdMs > 5000) holdMs = 5000;
+
+  Serial.print(F("{\"event\":\"FEED_START\",\"grams\":"));
+  Serial.print(clampedGrams);
+  Serial.print(F(",\"hold_ms\":"));
+  Serial.print(holdMs);
+  Serial.println(F("}"));
+
+  digitalWrite(PIN_RELAY_SERVO_PWR, RELAY_ON);
+  delay(120);               // Give Relay K4 & MG996R 5V rail time to stabilize
+
+  // 1. Open Gate (Spin Left)
+  feederServo.write(180);
+  delay(GATE_MOVE_MS);
+
+  // 2. Hold Gate Open to Dispense Pellets
+  feederServo.write(90);    // 90 = STOP
+  delay(holdMs);
+
+  // 3. Close Gate (Spin Right)
+  feederServo.write(0);
+  delay(GATE_MOVE_MS);
+
+  // 4. Stop & Cut Servo 5V Power
+  feederServo.write(90);    // 90 = STOP
+  delay(80);
+  digitalWrite(PIN_RELAY_SERVO_PWR, RELAY_OFF);
 }
 
 void startWaterChangeCycle() {
@@ -359,29 +388,28 @@ void processIncomingCommands() {
     cmd.trim();
 
     if (cmd.equalsIgnoreCase("FEED") || cmd.equalsIgnoreCase("F")) {
-      triggerFeedCycle();
+      triggerFeedCycle(50);
+    } else if (cmd.startsWith("FEED:") || cmd.startsWith("feed:")) {
+      int grams = cmd.substring(5).toInt();
+      triggerFeedCycle(grams > 0 ? grams : 50);
     } else if (cmd.equalsIgnoreCase("WATER_CHANGE")) {
       startWaterChangeCycle();
     } else if (cmd.equalsIgnoreCase("DRAIN_ON") || cmd.equalsIgnoreCase("1")) {
-      currentState = STATE_NORMAL;
       drainActive = true;
       digitalWrite(PIN_RELAY_DRAIN, RELAY_ON);
     } else if (cmd.equalsIgnoreCase("DRAIN_OFF") || cmd.equalsIgnoreCase("0")) {
-      currentState = STATE_NORMAL;
       drainActive = false;
       digitalWrite(PIN_RELAY_DRAIN, RELAY_OFF);
     } else if (cmd.equalsIgnoreCase("REFILL_ON") || cmd.equalsIgnoreCase("2")) {
-      currentState = STATE_NORMAL;
       refillActive = true;
       digitalWrite(PIN_RELAY_REFILL, RELAY_ON);
     } else if (cmd.equalsIgnoreCase("REFILL_OFF") || cmd.equalsIgnoreCase("9")) {
-      currentState = STATE_NORMAL;
       refillActive = false;
       digitalWrite(PIN_RELAY_REFILL, RELAY_OFF);
-    } else if (cmd.equalsIgnoreCase("AERATOR_ON") || cmd.equalsIgnoreCase("3") || cmd.equalsIgnoreCase("A") || cmd.equalsIgnoreCase("AERATOR")) {
+    } else if (cmd.equalsIgnoreCase("AERATOR_ON") || cmd.equalsIgnoreCase("3")) {
       aeratorActive = true;
       digitalWrite(PIN_RELAY_AERATOR, RELAY_ON);
-    } else if (cmd.equalsIgnoreCase("AERATOR_OFF") || cmd.equalsIgnoreCase("4") || cmd.equalsIgnoreCase("AO")) {
+    } else if (cmd.equalsIgnoreCase("AERATOR_OFF")) {
       aeratorActive = false;
       digitalWrite(PIN_RELAY_AERATOR, RELAY_OFF);
     } else if (cmd.equalsIgnoreCase("AUTO_ON")) {
