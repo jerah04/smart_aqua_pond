@@ -64,7 +64,10 @@ async function evaluateFishStressAndAutoRespond(visionInput = {}) {
   if (phConnected && (phVal < 6.8 || phVal > 8.2)) score += 18;
   if ((turbConnected && turbV < 2.5) || (tdsConnected && tdsVal > 650)) score += 20;
 
-  const visionDetectedStress = surface >= 55 || activity >= 80 || activity <= 16 || Boolean(visionInput.scenario && visionInput.scenario !== 'NORMAL');
+  const visionDetectedStress =
+    surface >= 55 ||
+    activity >= 80 ||
+    Boolean(visionInput.scenario && visionInput.scenario !== 'NORMAL');
 
   score = Math.min(100, Math.max(5, Math.round(score)));
 
@@ -83,18 +86,19 @@ async function evaluateFishStressAndAutoRespond(visionInput = {}) {
     ? 'Auto-Guard Active (No intervention needed)'
     : 'Manual Mode (Auto-Response paused)';
 
-  // AUTOMATIC HARDWARE ACTUATION ONLY WHEN VISION / SCENARIO ACTUALLY DETECTS FISH STRESS
-  // (Prevents unplugged or floating sensor wires during rewiring from turning IN1/IN3 relays ON)
-  if (current.autoResponseEnabled && visionDetectedStress && score >= 45) {
-    // 1. Always activate Oxygen Aerator to boost dissolved oxygen immediately
+  // AUTOMATIC HARDWARE ACTUATION ONLY ON CONFIRMED CRITICAL HYPOXIA (Surface Gasping >= 55% & Score >= 70)
+  // OR explicit demo scenario buttons. Never auto-start Drain Pump or Aerator just because fish are calm (Motion 0%).
+  const isExplicitTestScenario = Boolean(visionInput.scenario && visionInput.scenario !== 'NORMAL');
+  if (current.autoResponseEnabled && ((surface >= 55 && score >= 70) || (isExplicitTestScenario && score >= 45))) {
+    // 1. Activate Oxygen Aerator to boost dissolved oxygen
     queueArduinoCommand('AERATOR_ON');
     demoDashboard.devices = demoDashboard.devices.map(d =>
       d.device_key === 'aerator' ? { ...d, is_enabled: true } : d
     );
     autoAction = 'Auto-Guard: Oxygen Aerator turned ON';
 
-    // 2. If erratic stress is paired with high turbidity/TDS or explicit water stress scenario, trigger partial water change
-    if (visionInput.scenario === 'ERRATIC_WATER_STRESS' || (turbConnected && turbV < 2.2) || (tdsConnected && tdsVal > 750)) {
+    // 2. Only trigger Drain/Water Change on explicit ERRATIC_WATER_STRESS test button (never unexpectedly from camera!)
+    if (visionInput.scenario === 'ERRATIC_WATER_STRESS') {
       queueArduinoCommand('WATER_CHANGE');
       demoDashboard.readings.system_state = 'DRAINING';
       demoDashboard.devices = demoDashboard.devices.map(d =>

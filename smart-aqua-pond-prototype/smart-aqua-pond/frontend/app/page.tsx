@@ -1580,8 +1580,23 @@ export default function Home() {
             cellSkinCount[cIdx]++;
           }
 
-          // When Gemini Vision has confirmed real fish are in the tank, do NOT mask out pixels
-          // over brown wooden backdrops or glass tank reflections (which look like skin/potted plant to COCO-SSD)
+          // Always mask out TensorFlow-detected PEOPLE (hands/arms behind tank), even when fish are present.
+          // Only bypass non-person false positives (like potted plant / brown wall skin-tone) when Gemini confirms fish.
+          let insidePerson = false;
+          for (let k = 0; k < blockedObjects.length; k++) {
+            const bo = blockedObjects[k];
+            if (
+              bo.label === "person" &&
+              normPx >= bo.x &&
+              normPx <= bo.x + bo.w &&
+              normPy >= bo.y &&
+              normPy <= bo.y + bo.h
+            ) {
+              insidePerson = true;
+              break;
+            }
+          }
+          if (insidePerson) continue;
           if (!aiFishPresentRef.current && (insideNonFishObject || isSkin)) continue;
 
           const diff = Math.abs(currGray[idx] - prevGray[idx]);
@@ -1666,6 +1681,7 @@ export default function Home() {
           const y0 = Math.max(0, Math.floor(normY * H));
           const y1 = Math.min(H - 1, Math.ceil((normY + normH) * H));
           let vividPixels = 0;
+          let lumaSum = 0;
           let patchCount = 0;
           for (let py = y0; py <= y1; py += 2) {
             for (let px = x0; px <= x1; px += 2) {
@@ -1676,18 +1692,26 @@ export default function Home() {
               const pMax = Math.max(pr, pg, pb);
               const pMin = Math.min(pr, pg, pb);
               const pSat = pMax === 0 ? 0 : ((pMax - pMin) / pMax) * 255;
-              if (pSat >= 75) vividPixels++;
+              if (pSat >= 82 && pMax >= 55) vividPixels++;
+              lumaSum += 0.299 * pr + 0.587 * pg + 0.114 * pb;
               patchCount++;
             }
           }
           const vividRatio = patchCount > 0 ? vividPixels / patchCount : 0;
+          const avgLuma = patchCount > 0 ? lumaSum / patchCount : 0;
 
+          // Strict real-fish gate: reject giant glass/table boxes, border sensor cables, dark wires, and colorless reflections
           if (
-            boxArea > 0.14 ||
-            normH > 0.28 ||
-            clusterEnergy < 165 ||
-            (vividRatio < 0.08 && clusterEnergy < 320) ||
-            (centerY < 0.22 && !aiSurfaceGaspingRef.current)
+            normW > 0.24 ||
+            normH > 0.20 ||
+            boxArea > 0.036 ||
+            normX < 0.05 ||
+            normX + normW > 0.95 ||
+            normY + normH > 0.88 ||
+            clusterEnergy < 185 ||
+            vividRatio < 0.12 ||
+            (avgLuma < 58 && vividRatio < 0.2) ||
+            (centerY < 0.28 && !aiSurfaceGaspingRef.current)
           ) {
             rejectedHumans++;
             continue;
