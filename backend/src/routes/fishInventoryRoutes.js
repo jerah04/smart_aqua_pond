@@ -423,7 +423,7 @@ router.post('/analyze-fish-behavior', async (req, res) => {
       ? 'Auto-Guard Active (Fish species & behavior normal)'
       : 'Manual Mode (Auto-Response paused)';
 
-    if (autoOn && (stressScore >= 45 || parsed.surfaceGasping)) {
+    if (autoOn && parsed.surfaceGasping && stressScore >= 70) {
       queueArduinoCommand('AERATOR_ON');
       demoDashboard.devices = demoDashboard.devices.map(d =>
         d.device_key === 'aerator' ? { ...d, is_enabled: true } : d

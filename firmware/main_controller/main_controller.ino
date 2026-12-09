@@ -128,9 +128,9 @@ void setup() {
   pinMode(PIN_TDS, INPUT);
   pinMode(PIN_TURBIDITY, INPUT);
 
-  // Initialize Feeder Servo (360° Continuous: Keep attached with write(90) to actively lock motor at STOP)
-  feederServo.attach(PIN_SERVO_FEEDER);
-  feederServo.write(90); // 90 = STOP (never detach, so it actively brakes and rejects noise)
+  // Initialize Feeder Servo with standard RC pulse bounds (1000-2000us) required by digital MG996R 360°
+  feederServo.attach(PIN_SERVO_FEEDER, 1000, 2000);
+  feederServo.writeMicroseconds(1500); // 1500us = exact RC neutral STOP
 
   sensorTempTank.begin();
   sensorTempTank.setResolution(10);
@@ -255,8 +255,8 @@ void updateAutomationLogic() {
         currentState = STATE_NORMAL;
         break;
       }
-      // Reached partial drain level (e.g. 20% drained)
-      if (waterDepthCm <= DRAIN_TARGET_DEPTH_CM) {
+      // Reached partial drain level (require >=5s run & valid >0.5cm ultrasonic reading so 0cm glitch never stops early)
+      if (now - pumpCycleStartTime >= 5000 && waterDepthCm > 0.5 && waterDepthCm <= DRAIN_TARGET_DEPTH_CM) {
         digitalWrite(PIN_RELAY_DRAIN, RELAY_OFF);
         drainActive = false;
 
@@ -282,8 +282,8 @@ void updateAutomationLogic() {
         currentState = STATE_NORMAL;
         break;
       }
-      // Tank restored to full capacity
-      if (tankFillPct >= 95.0 || waterDepthCm >= TANK_FULL_DEPTH_CM) {
+      // Tank restored to full capacity (require >=5s run before stopping)
+      if (now - pumpCycleStartTime >= 5000 && (tankFillPct >= 95.0 || waterDepthCm >= TANK_FULL_DEPTH_CM)) {
         digitalWrite(PIN_RELAY_REFILL, RELAY_OFF);
         refillActive = false;
         currentState = STATE_NORMAL;
@@ -299,36 +299,47 @@ void updateAutomationLogic() {
 // ================= ACTUATION ACTIONS =================
 void triggerFeedCycle(int grams) {
   int clampedGrams = constrain(grams, 5, 500);
-  // 360° Continuous Servo Gate Mode: Open (Left) -> Hold Open (Drop Pellets) -> Close (Right)
-  const unsigned long GATE_MOVE_MS = 350; // Time to swing gate open/closed (~90° travel)
-  unsigned long holdMs = (unsigned long)clampedGrams * 20UL;
-  if (holdMs < 400) holdMs = 400;
-  if (holdMs > 5000) holdMs = 5000;
+  // Rotating Drum Dispenser — Whole-Turn Presets (Clockwise Only):
+  //   <= 15g  -> 1 full rotation
+  //   16-25g  -> 2 full rotations
+  //   26-50g  -> 3 full rotations
+  //   51-100g -> 4 full rotations
+  //   > 100g  -> 5 full rotations
+  const unsigned long ONE_FULL_TURN_MS = 1700;
+  int turns = 1;
+  if (clampedGrams <= 15) {
+    turns = 1;
+  } else if (clampedGrams <= 25) {
+    turns = 2;
+  } else if (clampedGrams <= 50) {
+    turns = 3;
+  } else if (clampedGrams <= 100) {
+    turns = 4;
+  } else {
+    turns = 5;
+  }
+  unsigned long spinMs = (unsigned long)turns * ONE_FULL_TURN_MS;
 
   Serial.print(F("{\"event\":\"FEED_START\",\"grams\":"));
   Serial.print(clampedGrams);
-  Serial.print(F(",\"hold_ms\":"));
-  Serial.print(holdMs);
+  Serial.print(F(",\"turns\":"));
+  Serial.print(turns);
+  Serial.print(F(",\"spin_ms\":"));
+  Serial.print(spinMs);
   Serial.println(F("}"));
 
+  // 1. Power ON Relay CH4 with neutral signal first so servo controller boots cleanly
+  feederServo.writeMicroseconds(1500);
   digitalWrite(PIN_RELAY_SERVO_PWR, RELAY_ON);
-  delay(120);               // Give Relay K4 & MG996R 5V rail time to stabilize
+  delay(250);
 
-  // 1. Open Gate (Spin Left)
-  feederServo.write(180);
-  delay(GATE_MOVE_MS);
+  // 2. Spin Clockwise for exact number of full drum turns
+  feederServo.writeMicroseconds(1000);
+  delay(spinMs);
 
-  // 2. Hold Gate Open to Dispense Pellets
-  feederServo.write(90);    // 90 = STOP
-  delay(holdMs);
-
-  // 3. Close Gate (Spin Right)
-  feederServo.write(0);
-  delay(GATE_MOVE_MS);
-
-  // 4. Stop & Cut Servo 5V Power
-  feederServo.write(90);    // 90 = STOP
-  delay(80);
+  // 3. Stop cleanly, then cut Relay CH4 power
+  feederServo.writeMicroseconds(1500);
+  delay(100);
   digitalWrite(PIN_RELAY_SERVO_PWR, RELAY_OFF);
 }
 
@@ -347,6 +358,7 @@ void stopAllPumps() {
   drainActive = false;
   refillActive = false;
   feederServo.write(90); // Actively lock 360° servo at STOP (speed 0)
+  digitalWrite(PIN_RELAY_SERVO_PWR, RELAY_OFF);
 }
 
 // ================= JSON TELEMETRY =================
@@ -393,20 +405,26 @@ void processIncomingCommands() {
       int grams = cmd.substring(5).toInt();
       triggerFeedCycle(grams > 0 ? grams : 50);
     } else if (cmd.equalsIgnoreCase("WATER_CHANGE")) {
+      currentState = STATE_NORMAL;
       startWaterChangeCycle();
     } else if (cmd.equalsIgnoreCase("DRAIN_ON") || cmd.equalsIgnoreCase("1")) {
+      currentState = STATE_NORMAL; // Auto-clear EMERGENCY_STOP so manual Drain stays ON
       drainActive = true;
       digitalWrite(PIN_RELAY_DRAIN, RELAY_ON);
     } else if (cmd.equalsIgnoreCase("DRAIN_OFF") || cmd.equalsIgnoreCase("0")) {
       drainActive = false;
       digitalWrite(PIN_RELAY_DRAIN, RELAY_OFF);
+      if (currentState == STATE_DRAINING) currentState = STATE_NORMAL;
     } else if (cmd.equalsIgnoreCase("REFILL_ON") || cmd.equalsIgnoreCase("2")) {
+      currentState = STATE_NORMAL; // Auto-clear EMERGENCY_STOP so manual Refill stays ON
       refillActive = true;
       digitalWrite(PIN_RELAY_REFILL, RELAY_ON);
     } else if (cmd.equalsIgnoreCase("REFILL_OFF") || cmd.equalsIgnoreCase("9")) {
       refillActive = false;
       digitalWrite(PIN_RELAY_REFILL, RELAY_OFF);
+      if (currentState == STATE_REFILLING) currentState = STATE_NORMAL;
     } else if (cmd.equalsIgnoreCase("AERATOR_ON") || cmd.equalsIgnoreCase("3")) {
+      currentState = STATE_NORMAL;
       aeratorActive = true;
       digitalWrite(PIN_RELAY_AERATOR, RELAY_ON);
     } else if (cmd.equalsIgnoreCase("AERATOR_OFF")) {
