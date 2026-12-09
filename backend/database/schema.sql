@@ -16,12 +16,29 @@ CREATE TABLE IF NOT EXISTS sensor_readings (
   pond_id INT NOT NULL,
   temperature_c DECIMAL(5,2) NOT NULL,
   ph DECIMAL(4,2) NOT NULL,
-  ammonia_mg_l DECIMAL(6,3) NOT NULL DEFAULT 0,
   turbidity_ntu DECIMAL(7,2) NOT NULL DEFAULT 0,
+  tds_mg_l DECIMAL(7,2) NOT NULL DEFAULT 0,
+  water_level_percent DECIMAL(5,2) NOT NULL DEFAULT 0,
   recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT fk_reading_pond FOREIGN KEY (pond_id) REFERENCES ponds(id) ON DELETE CASCADE,
   INDEX idx_pond_recorded (pond_id, recorded_at)
 );
+
+SET @sensor_db = DATABASE();
+SET @sql = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=@sensor_db AND table_name='sensor_readings' AND column_name='tds_mg_l'), 'SELECT 1', 'ALTER TABLE sensor_readings ADD COLUMN tds_mg_l DECIMAL(7,2) NOT NULL DEFAULT 0');
+PREPARE sensor_migration FROM @sql;
+EXECUTE sensor_migration;
+DEALLOCATE PREPARE sensor_migration;
+
+SET @sql = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=@sensor_db AND table_name='sensor_readings' AND column_name='water_level_percent'), 'SELECT 1', 'ALTER TABLE sensor_readings ADD COLUMN water_level_percent DECIMAL(5,2) NOT NULL DEFAULT 0');
+PREPARE sensor_migration FROM @sql;
+EXECUTE sensor_migration;
+DEALLOCATE PREPARE sensor_migration;
+
+SET @sql = IF(EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=@sensor_db AND table_name='sensor_readings' AND column_name='ammonia_mg_l'), 'ALTER TABLE sensor_readings DROP COLUMN ammonia_mg_l', 'SELECT 1');
+PREPARE sensor_migration FROM @sql;
+EXECUTE sensor_migration;
+DEALLOCATE PREPARE sensor_migration;
 
 CREATE TABLE IF NOT EXISTS alerts (
   id INT AUTO_INCREMENT PRIMARY KEY,
@@ -58,8 +75,8 @@ INSERT INTO ponds (id, name, species, volume_liters, status)
 VALUES (1, 'Pond Alpha', 'Nile Tilapia', 12000, 'healthy')
 ON DUPLICATE KEY UPDATE name=VALUES(name);
 
-INSERT INTO sensor_readings (pond_id, temperature_c, ph, ammonia_mg_l, turbidity_ntu)
-SELECT 1, 27.4, 7.3, 0.12, 18.5
+INSERT INTO sensor_readings (pond_id, temperature_c, ph, turbidity_ntu, tds_mg_l, water_level_percent)
+SELECT 1, 27.4, 7.3, 18.5, 320, 72
 WHERE NOT EXISTS (SELECT 1 FROM sensor_readings WHERE pond_id=1);
 
 INSERT INTO alerts (pond_id, severity, category, message)

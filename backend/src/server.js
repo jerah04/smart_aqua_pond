@@ -4,12 +4,22 @@ const cors = require('cors');
 const db = require('./db');
 
 const app = express();
-app.use(cors({ origin: process.env.FRONTEND_ORIGIN || 'http://localhost:3000' }));
+const allowedOrigins = new Set([
+  process.env.FRONTEND_ORIGIN,
+  'http://localhost:3000',
+  'http://localhost:3001'
+].filter(Boolean));
+app.use(cors({
+  origin: (origin, callback) => {
+    if (!origin || allowedOrigins.has(origin)) return callback(null, true);
+    return callback(new Error('Frontend origin is not allowed.'));
+  }
+}));
 app.use(express.json());
 
 const demoDashboard = {
   pond: { id: 1, name: 'Pond Alpha', species: 'Nile Tilapia', volume_liters: 12000, status: 'healthy' },
-  readings: { temperature_c: 27.4, ph: 7.3, ammonia_mg_l: 0.12, turbidity_ntu: 18.5, recorded_at: new Date().toISOString() },
+  readings: { temperature_c: 27.4, ph: 7.3, turbidity_ntu: 18.5, tds_mg_l: 320, water_level_percent: 72, recorded_at: new Date().toISOString() },
   devices: [{ device_key: 'aerator', label: 'Pond aerator', is_enabled: true }, { device_key: 'pump', label: 'Water circulation pump', is_enabled: false }],
   alerts: [{ id: 1, severity: 'warning', category: 'Fish health', message: 'Camera review recommended: unusual surface activity detected.', created_at: new Date().toISOString() }]
 };
@@ -26,7 +36,15 @@ app.get('/api/dashboard', async (_req, res) => {
     const [[reading]] = await db.query('SELECT * FROM sensor_readings WHERE pond_id=? ORDER BY recorded_at DESC LIMIT 1', [pond.id]);
     const [devices] = await db.query('SELECT device_key, label, is_enabled FROM devices WHERE pond_id=?', [pond.id]);
     const [alerts] = await db.query('SELECT id, severity, category, message, created_at FROM alerts WHERE pond_id=? AND is_resolved=FALSE ORDER BY created_at DESC LIMIT 8', [pond.id]);
-    res.json({ pond, readings: reading || demoDashboard.readings, devices, alerts });
+    const readings = reading ? {
+      temperature_c: reading.temperature_c ?? demoDashboard.readings.temperature_c,
+      ph: reading.ph ?? demoDashboard.readings.ph,
+      turbidity_ntu: reading.turbidity_ntu ?? demoDashboard.readings.turbidity_ntu,
+      tds_mg_l: reading.tds_mg_l ?? demoDashboard.readings.tds_mg_l,
+      water_level_percent: reading.water_level_percent ?? demoDashboard.readings.water_level_percent,
+      recorded_at: reading.recorded_at
+    } : demoDashboard.readings;
+    res.json({ pond, readings, devices, alerts });
   } catch (e) { console.error(e.message); res.status(500).json({ error: 'Unable to load dashboard data.' }); }
 });
 
